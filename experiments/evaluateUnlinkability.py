@@ -75,7 +75,8 @@ def evaluateUnlinkability(matedScores, nonMatedScores, omega=1.0, nBins=-1,
     D[omega * LR <= 1] = 0
 
     # Compute Dsys
-    Dsys = numpy.trapezoid(x=bin_centers, y=D * y1)
+    _trapz = getattr(numpy, "trapezoid", None) or numpy.trapz
+    Dsys = _trapz(D * y1, bin_centers)
 
     if figureFile is not None:
         _plotUnlinkability(matedScores, nonMatedScores, bin_edges, bin_centers, D,

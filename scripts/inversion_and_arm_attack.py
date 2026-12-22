@@ -79,45 +79,50 @@ def eval_dataset(ds_name, ds_tensor):
             cs.append(((victims_e @ A.T) >= 0).float() * 2.0 - 1.0)
         schemes[f"BioHashing-{L_bh}"] = {"type": "biohash", "L": L_bh, "As": As, "cs": cs}
 
-    As_pob, rhos_pob, cs_pob, cbars_pob, g1s_pob, g2s_pob = [], [], [], [], [], []
     g_mc = torch.Generator(device=DEVICE).manual_seed(9999)
     z_mc = torch.randn(20000, L, generator=g_mc, device=DEVICE)
     u_mc = torch.erf(z_mc / math.sqrt(2.0))
-    for s in arm_seeds:
-        A, rho = sorf3_matrix_and_rho(dim, BETA, L, s)
-        k_min = math.floor(-1.0 / BETA) - 1
-        if k_min % 2 == 0:
-            k_min -= 1
-        k_max = math.ceil(1.0 / BETA) + 2
-        odd_ks = torch.arange(k_min, k_max + 1, 2, device=DEVICE, dtype=torch.float32)
-        a_u = (BETA * (odd_ks[:, None] - rho[None, :])).clamp(-1.0, 1.0)
-        b_u = (BETA * (odd_ks[:, None] + 1.0 - rho[None, :])).clamp(-1.0, 1.0)
-        c_bar = (0.5 * (b_u - a_u).clamp_min(0.0)).sum(dim=0)
 
-        c_mc = torch.floor(u_mc / BETA + rho[None, :]).remainder(2) - c_bar[None, :]
-        g1 = (z_mc * c_mc).mean(dim=0)
-        g2 = ((z_mc ** 2 - 1.0) * c_mc).mean(dim=0)
+    for s_name, beta_val, ks_eval in (
+        ("PoB (beta=1.0)", 1.0, (1,)),
+        (f"PoB (beta={BETA})", BETA, KS),
+    ):
+        As_pob, rhos_pob, cs_pob, cbars_pob, g1s_pob, g2s_pob = [], [], [], [], [], []
+        for s in arm_seeds[:max(ks_eval)]:
+            A, rho = sorf3_matrix_and_rho(dim, beta_val, L, s)
+            k_min = math.floor(-1.0 / beta_val) - 1
+            if k_min % 2 == 0:
+                k_min -= 1
+            k_max = math.ceil(1.0 / beta_val) + 2
+            odd_ks = torch.arange(k_min, k_max + 1, 2, device=DEVICE, dtype=torch.float32)
+            a_u = (beta_val * (odd_ks[:, None] - rho[None, :])).clamp(-1.0, 1.0)
+            b_u = (beta_val * (odd_ks[:, None] + 1.0 - rho[None, :])).clamp(-1.0, 1.0)
+            c_bar = (0.5 * (b_u - a_u).clamp_min(0.0)).sum(dim=0)
 
-        u_v = torch.erf((victims_e @ A.T) / math.sqrt(2.0))
-        c_v = torch.floor(u_v / BETA + rho[None, :]).remainder(2)
+            c_mc = torch.floor(u_mc / beta_val + rho[None, :]).remainder(2) - c_bar[None, :]
+            g1 = (z_mc * c_mc).mean(dim=0)
+            g2 = ((z_mc ** 2 - 1.0) * c_mc).mean(dim=0)
 
-        As_pob.append(A)
-        rhos_pob.append(rho)
-        cs_pob.append(c_v)
-        cbars_pob.append(c_bar)
-        g1s_pob.append(g1)
-        g2s_pob.append(g2)
+            u_v = torch.erf((victims_e @ A.T) / math.sqrt(2.0))
+            c_v = torch.floor(u_v / beta_val + rho[None, :]).remainder(2)
 
-    schemes["PoB"] = {
-        "type": "pob", "beta": BETA, "L": L,
-        "As": As_pob, "rhos": rhos_pob, "cs": cs_pob, "cbars": cbars_pob, "g1s": g1s_pob, "g2s": g2s_pob,
-    }
+            As_pob.append(A)
+            rhos_pob.append(rho)
+            cs_pob.append(c_v)
+            cbars_pob.append(c_bar)
+            g1s_pob.append(g1)
+            g2s_pob.append(g2)
+
+        schemes[s_name] = {
+            "type": "pob", "beta": beta_val, "L": L, "ks": ks_eval,
+            "As": As_pob, "rhos": rhos_pob, "cs": cs_pob, "cbars": cbars_pob, "g1s": g1s_pob, "g2s": g2s_pob,
+        }
 
     ds_result = {"dataset": ds_name, "n_victims": nv, "thr_01": thr_01, "thr_001": thr_001, "Ks": list(KS), "schemes": {}}
     for s_name, sc in schemes.items():
         ds_result["schemes"][s_name] = {}
         print(f"  {s_name}")
-        for K in KS:
+        for K in sc.get("ks", KS):
             A_cat = torch.cat(sc["As"][:K], dim=0)
             c_cat = torch.cat(sc["cs"][:K], dim=1)
 
@@ -158,7 +163,7 @@ def eval_dataset(ds_name, ds_tensor):
                     loss = torch.relu(0.05 - c_cat * z).mean()
                 else:
                     u = torch.erf(z / math.sqrt(2.0))
-                    phase = math.pi * (u / BETA + rho_cat[None, :])
+                    phase = math.pi * (u / sc["beta"] + rho_cat[None, :])
                     loss = torch.relu(0.1 - (1.0 - 2.0 * c_cat) * torch.sin(phase)).mean()
                 loss.backward()
                 opt.step()
@@ -213,18 +218,19 @@ def main():
     arm = all_results[DATASETS[0]]
     thr_01 = arm["thr_01"]
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(11.5, 4.2), dpi=300)
+    pob_key = f"PoB (beta={BETA})"
     styles = {
         "BioHashing-512":  ("o--", "#d62728", "BioHashing ($L=512$, Adam)"),
         "BioHashing-2048": ("s--", "#ff7f0e", "BioHashing ($L=2048$, Adam)"),
-        "PoB":             ("D-",  "#1f77b4", rf"PoB ($\beta={BETA}$, Adam)"),
+        pob_key:           ("D-",  "#1f77b4", rf"PoB ($\beta={BETA}$, Adam)"),
     }
     for s_name, (fmt, col, lbl) in styles.items():
         ax1.plot(KS, [arm["schemes"][s_name][str(K)]["adam_cos_e"] for K in KS], fmt, color=col, lw=2.0, ms=5.5, label=lbl)
         ax2.plot(KS, [arm["schemes"][s_name][str(K)]["adam_asr01_t2"] for K in KS], fmt, color=col, lw=2.0, ms=5.5, label=lbl)
-    ax1.plot(KS, [arm["schemes"]["PoB"][str(K)]["linear_cos_e"] for K in KS], "v-", color="#2ca02c", lw=1.8, ms=5, label="PoB (Linear Inversion)")
-    ax1.plot(KS, [arm["schemes"]["PoB"][str(K)]["spectral_cos_e"] for K in KS], "x-", color="#17becf", lw=1.8, ms=6, label="PoB (2nd-Order Spectral)")
-    ax2.plot(KS, [arm["schemes"]["PoB"][str(K)]["linear_asr01_t2"] for K in KS], "v-", color="#2ca02c", lw=1.8, ms=5, label="PoB (Linear Inversion)")
-    ax2.plot(KS, [arm["schemes"]["PoB"][str(K)]["spectral_asr01_t2"] for K in KS], "x-", color="#17becf", lw=1.8, ms=6, label="PoB (2nd-Order Spectral)")
+    ax1.plot(KS, [arm["schemes"][pob_key][str(K)]["linear_cos_e"] for K in KS], "v-", color="#2ca02c", lw=1.8, ms=5, label="PoB (Linear Inversion)")
+    ax1.plot(KS, [arm["schemes"][pob_key][str(K)]["spectral_cos_e"] for K in KS], "x-", color="#17becf", lw=1.8, ms=6, label="PoB (2nd-Order Spectral)")
+    ax2.plot(KS, [arm["schemes"][pob_key][str(K)]["linear_asr01_t2"] for K in KS], "v-", color="#2ca02c", lw=1.8, ms=5, label="PoB (Linear Inversion)")
+    ax2.plot(KS, [arm["schemes"][pob_key][str(K)]["spectral_asr01_t2"] for K in KS], "x-", color="#17becf", lw=1.8, ms=6, label="PoB (2nd-Order Spectral)")
 
     ax1.axhline(thr_01, color="black", ls=":", lw=1.2, label=f"ArcFace FAR=0.1% ({thr_01:.2f})")
     ax1.set_xlabel("Number of Compromised Records $K$", fontsize=10.5)

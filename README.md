@@ -62,7 +62,18 @@ pip install -r requirements.txt
 
 ## Reproducing Paper Experiments
 
-Place the 512-D ArcFace feature tensors (`LFW.pt`, `CASIA-WebFace.pt`, `ColorFeret.pt`, `FEI.pt`, each of shape `(127, 12, 512)`) in `./data`. All scripts read from `./data` and save results/figures to `./outputs` by default; you can override paths either by editing the constants at the top of each script or via environment variables (`POB_DATA_DIR`, `POB_OUT_DIR`, `POB_HELDOUT_PT`, `LFW_DIR`, `PAIRS_FILE`).
+Place the 512-D ArcFace feature tensors (`LFW.pt`, `CASIA-WebFace.pt`, `ColorFeret.pt`, `FEI.pt`, each of shape `(127, 12, 512)`) in `./data`. Additional data files used by individual scripts:
+
+- `data/muct_heldout_127_12_512.pt`: held-out MUCT ArcFace feature tensor of shape `(127, 12, 512)` (`float32`, unit-norm) for `scripts/parameter_selection_muct.py`.
+- `data/pairs.txt`: official LFW 10-fold verification pairs file (tab-separated header `10\t300` followed by 6,000 genuine/impostor pairs) for `scripts/lfw_10fold_evaluation.py`.
+- `data/lfw/lfw_10fold_embeddings.pt`: dictionary mapping relative LFW image paths (e.g., `"Aaron_Peirsol/Aaron_Peirsol_0001.jpg"`) to 512-D unit-norm `torch.Tensor` embeddings for `scripts/lfw_10fold_evaluation.py`.
+
+All scripts read from `./data` and save results/figures to `./outputs` by default; you can override paths either by editing the constants at the top of each script or via environment variables (`POB_DATA_DIR`, `POB_OUT_DIR`, `POB_HELDOUT_PT`, `LFW_DIR`, `PAIRS_FILE`, `POB_LFW_EMB`).
+
+### Implementation Notes
+
+- **Independent PRNGs**: The PyTorch (`src/pob_hashing.py`) and NumPy (`src/numpy_impl.py`) implementations use independent random number generators (`torch.Generator` vs. `np.random.default_rng`) and should not be mixed for the same user seed.
+- **Template bit-packing**: `encode()` / `pob_encode_np()` return unpacked `uint8` binary arrays of length `L = 2048` (one bit per byte) for convenient vectorized matching; pack to 256 bytes for storage or transmission via `np.packbits(c)`.
 
 ```bash
 # 1. Recognition performance comparison (Sec. IV-D, Table III & Fig. 5)

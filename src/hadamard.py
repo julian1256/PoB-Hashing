@@ -69,62 +69,14 @@ def gaussian_matrix(order: int = 1024, seed: int = 42) -> NDArray:
     matrix = rng.normal(0.0, 1.0, size=(order, order))
     return (matrix / np.sqrt(order)).astype(np.float32)
 
-def haar_matrix(order: int = 1024, seed: int = 42) -> NDArray:
-    rng = np.random.default_rng(seed)
-    gaussian = rng.normal(0.0, 1.0, size=(order, order))
-
-    q, r = np.linalg.qr(gaussian)
-
-    signs = np.where(np.diag(r) >= 0.0, 1.0, -1.0)
-    q = q @ np.diag(signs)
-
-    return q.astype(np.float32)
-
-def haar_matrix(order: int, seed: int = 42) -> np.ndarray:
+def haar_matrix(order: int = 1024, seed: int = 42) -> np.ndarray:
     """Generate a Haar-distributed orthogonal order x order matrix."""
     if order <= 0:
         raise ValueError("order must be positive")
 
     rng = np.random.default_rng(seed)
-
-    # A Gaussian square matrix
-    matrix = rng.normal(
-        loc=0.0,
-        scale=1.0,
-        size=(order, order),
-    )
-
-    # QR decomposition
+    matrix = rng.normal(loc=0.0, scale=1.0, size=(order, order))
     q, r = np.linalg.qr(matrix)
-
-    # Correct signs so that Q is a uniform Haar sample
-    diagonal = np.diag(r)
-    signs = np.where(diagonal >= 0.0, 1.0, -1.0)
+    signs = np.where(np.diag(r) >= 0.0, 1.0, -1.0)
     q = q @ np.diag(signs)
-
     return q.astype(np.float32)
-
-def tv_ordered_hadamard(order=1024):
-
-    side = int(np.sqrt(order))
-    if side * side != order:
-        raise ValueError("Hadamard dimension must be a square number for TV mask reshaping")
-
-    H = hadamard(order).astype(np.int8)  # 1024 x 1024, values in {-1, +1}
-
-    masks = H.reshape(order, side, side).astype(np.int16)
-
-    dx = np.zeros_like(masks, dtype=np.int16)
-    dy = np.zeros_like(masks, dtype=np.int16)
-
-    dx[:, :, :-1] = masks[:, :, 1:] - masks[:, :, :-1]
-    dy[:, :-1, :] = masks[:, 1:, :] - masks[:, :-1, :]
-
-    tv = np.sqrt(dx.astype(np.float32) ** 2 + dy.astype(np.float32) ** 2).sum(axis=(1, 2))
-    orderr = np.argsort(tv, kind="stable")
-    return H[orderr]
-
-
-# Backward-compatible name used by the face evaluation scripts.
-def tv_hadamard_transform(order=1024):
-    return tv_ordered_hadamard(order)

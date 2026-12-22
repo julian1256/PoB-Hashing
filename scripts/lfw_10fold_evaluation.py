@@ -147,7 +147,8 @@ def main():
         ("SWG-MinHash",         lambda xt, s: torch.from_numpy(swg_minhash(xt.numpy(), seed=s)),         "jac"),
         ("Chaos-IoM",           lambda xt, s: chaos_encode(xt, s, min_seed, cache_dir),                  "exact"),
         ("PoB (Plain Hamming)", lambda xt, s: pob_encode(xt, beta=0.78, L=2048, seed=s),                 "hamming"),
-        ("PoB (Weighted)",      None,                                                                    "pob_weighted"),
+        ("PoB (beta=1.0)",      None,                                                                    "pob_weighted_1.0"),
+        ("PoB (beta=0.78)",     None,                                                                    "pob_weighted_0.78"),
     ]
 
     results, csv_rows = {}, []
@@ -158,9 +159,10 @@ def main():
         for s in cur_seeds:
             if mode == "cos":
                 sf = lambda i1, i2: (x_np[i1] * x_np[i2]).sum(axis=-1)
-            elif mode == "pob_weighted":
-                c_e = pob_encode(x.to(DEVICE), beta=0.78, L=2048, seed=s).float().cpu().numpy()
-                w_q, c_bar = pob_query_weights(x.to(DEVICE), beta=0.78, L=2048, seed=s, r0=0.65)
+            elif mode.startswith("pob_weighted_"):
+                beta_val = float(mode.split("_")[-1])
+                c_e = pob_encode(x.to(DEVICE), beta=beta_val, L=2048, seed=s).float().cpu().numpy()
+                w_q, c_bar = pob_query_weights(x.to(DEVICE), beta=beta_val, L=2048, seed=s, r0=0.65)
                 c_cent = c_e - c_bar.cpu().numpy()[None, :]
                 w_np = w_q.cpu().numpy()
                 sf = lambda i1, i2, cc=c_cent, ww=w_np: 0.5 + (cc[i1] * ww[i2]).sum(axis=-1)

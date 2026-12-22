@@ -43,7 +43,8 @@ def eval_heldout_eer(feat_np, beta, L, r0, protocol="fvc"):
         S4 = (0.5 + (c_e - c_bar[None, :]) @ w_q.T).reshape(ni, ns, ni, ns)
         if protocol == "fvc":
             gen = S4[np.arange(ni)[:, None], iu[None, :], np.arange(ni)[:, None], ju[None, :]].reshape(-1)
-            imp = S4[ii, 0, jj, 0].reshape(-1)
+            pick = np.random.default_rng(s + 999).integers(0, ns, size=ni)
+            imp = S4[ii, pick[ii], jj, pick[jj]].reshape(-1)
         else:
             gen = S4[np.arange(ni), :, np.arange(ni), :][:, mask_g].reshape(-1)
             imp = S4.transpose(0, 2, 1, 3)[mask_i].reshape(-1)
@@ -55,6 +56,37 @@ def sorf3_matrix_and_rho(dim, beta, L, seed):
     I = torch.eye(dim, device=DEVICE, dtype=torch.float32)
     Z, rho = pob_project(I, beta=beta, L=L, seed=seed, layers=3)
     return Z.T.contiguous(), rho
+
+
+def run_linear_inversion(victims_e, victims_p, A, rho, beta, thr_01):
+    L = A.shape[0]
+    k_min = math.floor(-1.0 / beta) - 1
+    if k_min % 2 == 0:
+        k_min -= 1
+    k_max = math.ceil(1.0 / beta) + 2
+    odd_ks = torch.arange(k_min, k_max + 1, 2, device=DEVICE, dtype=torch.float32)
+    a_u = (beta * (odd_ks[:, None] - rho[None, :])).clamp(-1.0, 1.0)
+    b_u = (beta * (odd_ks[:, None] + 1.0 - rho[None, :])).clamp(-1.0, 1.0)
+    c_bar = (0.5 * (b_u - a_u).clamp_min(0.0)).sum(dim=0)
+
+    g_mc = torch.Generator(device=DEVICE).manual_seed(777)
+    z_mc = torch.randn(20000, L, generator=g_mc, device=DEVICE)
+    u_mc = torch.erf(z_mc / math.sqrt(2.0))
+    c_mc = torch.floor(u_mc / beta + rho[None, :]).remainder(2) - c_bar[None, :]
+    g1 = (z_mc * c_mc).mean(dim=0)
+
+    u_v = torch.erf((victims_e @ A.T) / math.sqrt(2.0))
+    c_v = torch.floor(u_v / beta + rho[None, :]).remainder(2) - c_bar[None, :]
+    x_lin = (c_v * g1[None, :]) @ A
+    x_lin = x_lin / x_lin.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+    cos_t1 = (x_lin * victims_e).sum(dim=-1).cpu().numpy()
+    cos_t2 = (x_lin * victims_p).sum(dim=-1).cpu().numpy()
+    return {
+        "lin_cos_t1": float(cos_t1.mean()),
+        "lin_cos_t2": float(cos_t2.mean()),
+        "lin_asr_t1": float((cos_t1 >= thr_01).mean() * 100.0),
+        "lin_asr_t2": float((cos_t2 >= thr_01).mean() * 100.0),
+    }
 
 
 def run_interval_adam(victims_e, victims_p, A, rho, beta, thr_01):
@@ -88,26 +120,52 @@ def run_interval_adam(victims_e, victims_p, A, rho, beta, thr_01):
 
 
 @torch.no_grad()
-def run_ga_preimage(victims_e, victims_p, A, rho, beta, thr_01):
+def run_ga_preimage(victims_e, victims_p, A, rho, beta, thr_01, r0=0.65):
     V, dim = victims_e.shape
-    pop_size, gens, pc, pm, elite = 100, 1000, 0.7, 0.01, 4
+    pop_size, gens, pc, pm, elite = 100, 1000, 0.7, 0.01, 20
     n_child = pop_size - elite
     n_pairs = n_child // 2
+    sqrt2 = math.sqrt(2.0)
+    inv_sqrt2 = 1.0 / sqrt2
 
-    u_t = torch.erf((victims_e @ A.T) / math.sqrt(2.0))
-    c_target_b = torch.floor(u_t / beta + rho[None, :]).remainder(2).to(torch.uint8)[:, None, :]
+    k_min = math.floor(-1.0 / beta) - 1
+    if k_min % 2 == 0:
+        k_min -= 1
+    k_max = math.ceil(1.0 / beta) + 2
+    odd_ks = torch.arange(k_min, k_max + 1, 2, device=DEVICE, dtype=torch.float32)
+    a_u = (beta * (odd_ks[:, None] - rho[None, :])).clamp(-1.0, 1.0)
+    b_u = (beta * (odd_ks[:, None] + 1.0 - rho[None, :])).clamp(-1.0, 1.0)
+    valid = b_u > a_u
+    c_bar = (0.5 * (b_u - a_u).clamp_min(0.0)).sum(dim=0)
+
+    eps = 1e-6
+    z_lo = torch.where(a_u <= -1.0 + eps, -12.0, sqrt2 * torch.erfinv(a_u.clamp(-1.0 + eps, 1.0 - eps)))
+    z_hi = torch.where(b_u >= 1.0 - eps, +12.0, sqrt2 * torch.erfinv(b_u.clamp(-1.0 + eps, 1.0 - eps)))
+    inv_std = 1.0 / (math.sqrt(max(1.0 - r0 * r0, 1e-8)) * sqrt2)
+
+    A_T = A.T.contiguous()
+    u_t = torch.erf((victims_e @ A_T) * inv_sqrt2)
+    c_e = torch.floor(u_t / beta + rho[None, :]).remainder(2)
+    c_cent = (c_e - c_bar[None, :])[:, None, :]
 
     g = torch.Generator(device=DEVICE).manual_seed(2026)
     pop = torch.randn(V, pop_size, dim, device=DEVICE, generator=g)
     pop = pop / pop.norm(dim=-1, keepdim=True).clamp_min(1e-12)
 
-    A_T = A.T.contiguous()
-    inv_sqrt2 = 1.0 / math.sqrt(2.0)
-
     def eval_fit(p):
-        u = torch.erf(torch.matmul(p, A_T) * inv_sqrt2)
-        c = torch.floor(u / beta + rho[None, None, :]).remainder(2).to(torch.uint8)
-        return (c == c_target_b).float().mean(dim=-1)
+        z = torch.matmul(p, A_T)
+        mean = r0 * z
+        prob = torch.zeros_like(z)
+        for b_idx in range(valid.shape[0]):
+            v_mask = valid[b_idx]
+            if not v_mask.any():
+                continue
+            hi_cdf = 0.5 * (1.0 + torch.erf((z_hi[b_idx] - mean) * inv_std))
+            lo_cdf = 0.5 * (1.0 + torch.erf((z_lo[b_idx] - mean) * inv_std))
+            prob = prob + torch.where(v_mask, (hi_cdf - lo_cdf).clamp_min(0.0), 0.0)
+        diff = prob - c_bar[None, None, :]
+        w_q = diff / diff.abs().sum(dim=-1, keepdim=True).clamp_min(1e-12)
+        return 0.5 + (c_cent * w_q).sum(dim=-1)
 
     fit = eval_fit(pop)
     v_idx = torch.arange(V, device=DEVICE)[:, None]
@@ -182,18 +240,20 @@ def main():
         eer_fvc, std_fvc = eval_heldout_eer(feat_np, beta=b, L=2048, r0=0.65, protocol="fvc")
         eer_all, std_all = eval_heldout_eer(feat_np, beta=b, L=2048, r0=0.65, protocol="allpairs")
         A, rho = sorf3_matrix_and_rho(dim, b, 2048, seed=SEEDS[0])
+        lin = run_linear_inversion(victims_e, victims_p, A, rho, b, thr_01)
         ad = run_interval_adam(victims_e, victims_p, A, rho, b, thr_01)
         ga = run_ga_preimage(victims_e, victims_p, A, rho, b, thr_01)
         beta_rows.append({
             "beta": b,
             "eer_fvc_mean": eer_fvc, "eer_fvc_std": std_fvc,
             "eer_all_mean": eer_all, "eer_all_std": std_all,
-            **ad, **ga,
+            **lin, **ad, **ga,
         })
         print(
             f"  beta={b:4.2f} | EER(FVC/All)={eer_fvc:5.2f}/{eer_all:5.2f}% "
-            f"| Adam T1/T2={ad['adam_asr_t1']:5.1f}/{ad['adam_asr_t2']:5.1f}% (cos={ad['adam_cos_t1']:.3f}) "
-            f"| GA T1/T2={ga['ga_asr_t1']:5.1f}/{ga['ga_asr_t2']:5.1f}% (cos={ga['ga_cos_t1']:.3f}) [{time.perf_counter()-tb:.1f}s]"
+            f"| Lin T1/T2={lin['lin_asr_t1']:5.1f}/{lin['lin_asr_t2']:5.1f}% (cos={lin['lin_cos_t1']:.3f}) "
+            f"| Adam T1/T2={ad['adam_asr_t1']:5.1f}/{ad['adam_asr_t2']:5.1f}% "
+            f"| GA T1/T2={ga['ga_asr_t1']:5.1f}/{ga['ga_asr_t2']:5.1f}% [{time.perf_counter()-tb:.1f}s]"
         )
 
     # Sweep r0
@@ -232,11 +292,14 @@ def main():
     # Plot 3-panel parameter selection figure (Fig. 4)
     for proto_key, suffix in (("fvc", "fvc"), ("all", "allpairs")):
         fig, axes = plt.subplots(1, 3, figsize=(13.5, 4.0), dpi=300)
-        bs = [r["beta"] for r in beta_rows]
+        bs = np.array([r["beta"] for r in beta_rows])
+        bm = np.array([r[f"eer_{proto_key}_mean"] for r in beta_rows])
+        bsd = np.array([r[f"eer_{proto_key}_std"] for r in beta_rows])
 
         ax1 = axes[0]
-        ax1.axvspan(0.72, 0.78, color="#2ca02c", alpha=0.14)
-        l1, = ax1.plot(bs, [r[f"eer_{proto_key}_mean"] for r in beta_rows], "o-", color="#1f77b4", lw=2, ms=4, label=f"{LABEL} EER (%)")
+        ax1.axvspan(0.70, 0.82, color="#2ca02c", alpha=0.14)
+        ax1.fill_between(bs, bm - bsd, bm + bsd, color="#1f77b4", alpha=0.22, lw=0)
+        l1, = ax1.plot(bs, bm, "o-", color="#1f77b4", lw=2.0, ms=4, label=f"{LABEL} EER (%)")
         ax1.axvline(0.78, color="#2ca02c", ls="--", lw=1.3)
         ax1.set_xlabel(r"Band width $\beta$", fontsize=10)
         ax1.set_ylabel(f"Held-Out {LABEL} EER (%)", color="#1f77b4", fontsize=10)
@@ -245,12 +308,22 @@ def main():
         ax1.grid(True, ls=":", alpha=0.4)
 
         ax1r = ax1.twinx()
-        l2, = ax1r.plot(bs, [r["adam_asr_t2"] for r in beta_rows], "s--", color="#d62728", lw=1.6, ms=4, label="Interval-Adam ASR (%)")
-        l3, = ax1r.plot(bs, [r["ga_asr_t2"] for r in beta_rows], "^:", color="#ff7f0e", lw=1.6, ms=4.5, label="GA Pre-Image ASR (%)")
+        l2, = ax1r.plot(bs, [r["lin_asr_t2"] for r in beta_rows], "s--", color="#d62728", lw=1.7, ms=4, label="Linear inversion ASR (%)")
+        l3, = ax1r.plot(bs, [r["adam_asr_t2"] for r in beta_rows], "^--", color="#ff7f0e", lw=1.6, ms=4.5, label="Gradient (Adam) ASR (%)")
+        l4, = ax1r.plot(bs, [r["ga_asr_t2"] for r in beta_rows], "d:", color="#9467bd", lw=1.6, ms=4, label="GA pre-image ASR (%)")
         ax1r.set_ylabel("Cross-Image ASR @ FAR=0.1% (%)", color="#d62728", fontsize=9.5)
         ax1r.tick_params(axis="y", labelcolor="#d62728")
-        ax1r.set_ylim(-5, 108)
-        ax1.legend([l1, l2, l3], [l1.get_label(), l2.get_label(), l3.get_label()], loc="upper left", fontsize=8)
+        ax1r.set_ylim(-5, 145)
+        ax1r.set_yticks([0, 20, 40, 60, 80, 100])
+        leg = ax1r.legend(
+            [l1, l2, l3, l4],
+            [h.get_label() for h in (l1, l2, l3, l4)],
+            loc="upper left",
+            fontsize=7.6,
+            frameon=True,
+            framealpha=0.95,
+        )
+        leg.set_zorder(10)
 
         ax2 = axes[1]
         ax2.errorbar(
