@@ -1,4 +1,4 @@
-# Non-invertibility and multi-record ARM attacks: linear, spectral, and Adam (Sec. V-A, V-H, Tables V, VI & IX).
+# Non-invertibility (linear & Adam, K=1) and multi-record joint optimization ARM (Sec. V-A, V-H, Tables V, VI & IX).
 import json
 import math
 import os
@@ -87,7 +87,7 @@ def eval_dataset(ds_name, ds_tensor):
         ("PoB (beta=1.0)", 1.0, (1,)),
         (f"PoB (beta={BETA})", BETA, KS),
     ):
-        As_pob, rhos_pob, cs_pob, cbars_pob, g1s_pob, g2s_pob = [], [], [], [], [], []
+        As_pob, rhos_pob, cs_pob, cbars_pob, g1s_pob = [], [], [], [], []
         for s in arm_seeds[:max(ks_eval)]:
             A, rho = sorf3_matrix_and_rho(dim, beta_val, L, s)
             k_min = math.floor(-1.0 / beta_val) - 1
@@ -101,7 +101,6 @@ def eval_dataset(ds_name, ds_tensor):
 
             c_mc = torch.floor(u_mc / beta_val + rho[None, :]).remainder(2) - c_bar[None, :]
             g1 = (z_mc * c_mc).mean(dim=0)
-            g2 = ((z_mc ** 2 - 1.0) * c_mc).mean(dim=0)
 
             u_v = torch.erf((victims_e @ A.T) / math.sqrt(2.0))
             c_v = torch.floor(u_v / beta_val + rho[None, :]).remainder(2)
@@ -111,11 +110,10 @@ def eval_dataset(ds_name, ds_tensor):
             cs_pob.append(c_v)
             cbars_pob.append(c_bar)
             g1s_pob.append(g1)
-            g2s_pob.append(g2)
 
         schemes[s_name] = {
             "type": "pob", "beta": beta_val, "L": L, "ks": ks_eval,
-            "As": As_pob, "rhos": rhos_pob, "cs": cs_pob, "cbars": cbars_pob, "g1s": g1s_pob, "g2s": g2s_pob,
+            "As": As_pob, "rhos": rhos_pob, "cs": cs_pob, "cbars": cbars_pob, "g1s": g1s_pob,
         }
 
     ds_result = {"dataset": ds_name, "n_victims": nv, "thr_01": thr_01, "thr_001": thr_001, "Ks": list(KS), "schemes": {}}
@@ -126,31 +124,25 @@ def eval_dataset(ds_name, ds_tensor):
             A_cat = torch.cat(sc["As"][:K], dim=0)
             c_cat = torch.cat(sc["cs"][:K], dim=1)
 
-            # 1. Correlation-weighted linear inversion
-            if sc["type"] == "biohash":
-                x_lin = c_cat @ A_cat
-            else:
-                c_cent = torch.cat([sc["cs"][k] - sc["cbars"][k][None, :] for k in range(K)], dim=1)
-                x_lin = (c_cent * torch.cat(sc["g1s"][:K], dim=0)[None, :]) @ A_cat
-            x_lin = x_lin / x_lin.norm(dim=-1, keepdim=True).clamp_min(1e-12)
-            st_ce = (x_lin * victims_e).sum(dim=-1).cpu().numpy()
-            st_cp = (x_lin * victims_p).sum(dim=-1).cpu().numpy()
+            # 1. Correlation-weighted linear inversion (single-record, Table V)
+            rec = {}
+            if K == 1:
+                if sc["type"] == "biohash":
+                    x_lin = c_cat @ A_cat
+                else:
+                    c_cent = sc["cs"][0] - sc["cbars"][0][None, :]
+                    x_lin = (c_cent * sc["g1s"][0][None, :]) @ A_cat
+                x_lin = x_lin / x_lin.norm(dim=-1, keepdim=True).clamp_min(1e-12)
+                st_ce = (x_lin * victims_e).sum(dim=-1).cpu().numpy()
+                st_cp = (x_lin * victims_p).sum(dim=-1).cpu().numpy()
+                rec.update({
+                    "linear_cos_e": float(st_ce.mean()),
+                    "linear_asr01_t1": float((st_ce >= thr_01).mean() * 100.0),
+                    "linear_asr01_t2": float((st_cp >= thr_01).mean() * 100.0),
+                    "linear_asr001_t1": float((st_ce >= thr_001).mean() * 100.0),
+                })
 
-            # 2. 2nd-order spectral attack (PoB)
-            sp_ce, sp_cp = np.zeros(nv), np.zeros(nv)
-            if sc["type"] == "pob":
-                c_cent = torch.cat([sc["cs"][k] - sc["cbars"][k][None, :] for k in range(K)], dim=1)
-                g2_cat = torch.cat(sc["g2s"][:K], dim=0)
-                for v in range(nv):
-                    M = (A_cat.T * (c_cent[v] * g2_cat)[None, :]) @ A_cat
-                    _, evecs = torch.linalg.eigh(M)
-                    c1, c2 = evecs[:, -1], evecs[:, 0]
-                    d1, d2 = float((c1 * victims_e[v]).sum()), float((c2 * victims_e[v]).sum())
-                    xh = (1.0 if d1 >= 0 else -1.0) * c1 if abs(d1) >= abs(d2) else (1.0 if d2 >= 0 else -1.0) * c2
-                    sp_ce[v] = float((xh * victims_e[v]).sum())
-                    sp_cp[v] = float((xh * victims_p[v]).sum())
-
-            # 3. White-box Adam gradient inversion
+            # 2. White-box Adam gradient inversion / joint-optimization ARM (Tables VI & IX)
             torch.manual_seed(42 + K)
             x_opt = torch.randn(nv, dim, device=DEVICE, requires_grad=True)
             opt = torch.optim.Adam([x_opt], lr=ADAM_LR)
@@ -172,28 +164,20 @@ def eval_dataset(ds_name, ds_tensor):
                 ad_ce = (xn * victims_e).sum(dim=-1).cpu().numpy()
                 ad_cp = (xn * victims_p).sum(dim=-1).cpu().numpy()
 
-            rec = {
-                "linear_cos_e": float(st_ce.mean()),
-                "linear_asr01_t1": float((st_ce >= thr_01).mean() * 100.0),
-                "linear_asr01_t2": float((st_cp >= thr_01).mean() * 100.0),
-                "linear_asr001_t1": float((st_ce >= thr_001).mean() * 100.0),
+            rec.update({
                 "adam_cos_e": float(ad_ce.mean()),
                 "adam_asr01_t1": float((ad_ce >= thr_01).mean() * 100.0),
                 "adam_asr01_t2": float((ad_cp >= thr_01).mean() * 100.0),
                 "adam_asr001_t1": float((ad_ce >= thr_001).mean() * 100.0),
-            }
-            if sc["type"] == "pob":
-                rec.update({
-                    "spectral_cos_e": float(sp_ce.mean()),
-                    "spectral_asr01_t1": float((sp_ce >= thr_01).mean() * 100.0),
-                    "spectral_asr01_t2": float((sp_cp >= thr_01).mean() * 100.0),
-                    "spectral_asr001_t1": float((sp_ce >= thr_001).mean() * 100.0),
-                })
+            })
             ds_result["schemes"][s_name][str(K)] = rec
-            sp_str = f" | Spectral cos={rec['spectral_cos_e']:.3f} ASR={rec['spectral_asr01_t1']:5.1f}/{rec['spectral_asr01_t2']:5.1f}%" if sc["type"] == "pob" else ""
+            lin_str = (
+                f"Linear cos={rec['linear_cos_e']:.3f} ASR(T1/T2)={rec['linear_asr01_t1']:5.1f}/{rec['linear_asr01_t2']:5.1f}% | "
+                if K == 1 else ""
+            )
             print(
-                f"    K={K:2d} | Linear cos={rec['linear_cos_e']:.3f} ASR(T1/T2)={rec['linear_asr01_t1']:5.1f}/{rec['linear_asr01_t2']:5.1f}% "
-                f"| Adam cos={rec['adam_cos_e']:.3f} ASR(T1/T2)={rec['adam_asr01_t1']:5.1f}/{rec['adam_asr01_t2']:5.1f}%{sp_str}"
+                f"    K={K:2d} | {lin_str}"
+                f"Adam cos={rec['adam_cos_e']:.3f} ASR(T1/T2)={rec['adam_asr01_t1']:5.1f}/{rec['adam_asr01_t2']:5.1f}%"
             )
 
     return ds_result
@@ -227,10 +211,6 @@ def main():
     for s_name, (fmt, col, lbl) in styles.items():
         ax1.plot(KS, [arm["schemes"][s_name][str(K)]["adam_cos_e"] for K in KS], fmt, color=col, lw=2.0, ms=5.5, label=lbl)
         ax2.plot(KS, [arm["schemes"][s_name][str(K)]["adam_asr01_t2"] for K in KS], fmt, color=col, lw=2.0, ms=5.5, label=lbl)
-    ax1.plot(KS, [arm["schemes"][pob_key][str(K)]["linear_cos_e"] for K in KS], "v-", color="#2ca02c", lw=1.8, ms=5, label="PoB (Linear Inversion)")
-    ax1.plot(KS, [arm["schemes"][pob_key][str(K)]["spectral_cos_e"] for K in KS], "x-", color="#17becf", lw=1.8, ms=6, label="PoB (2nd-Order Spectral)")
-    ax2.plot(KS, [arm["schemes"][pob_key][str(K)]["linear_asr01_t2"] for K in KS], "v-", color="#2ca02c", lw=1.8, ms=5, label="PoB (Linear Inversion)")
-    ax2.plot(KS, [arm["schemes"][pob_key][str(K)]["spectral_asr01_t2"] for K in KS], "x-", color="#17becf", lw=1.8, ms=6, label="PoB (2nd-Order Spectral)")
 
     ax1.axhline(thr_01, color="black", ls=":", lw=1.2, label=f"ArcFace FAR=0.1% ({thr_01:.2f})")
     ax1.set_xlabel("Number of Compromised Records $K$", fontsize=10.5)
