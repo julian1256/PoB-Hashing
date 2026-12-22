@@ -4,9 +4,10 @@ __pycache__/
 .pytest_cache/
 .DS_Store
 outputs/
-data/
+data/*
 cache/
 *.pt
 *.pth
 *.npy
 *.npz
+!data/LFW.pt
