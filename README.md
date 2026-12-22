@@ -62,8 +62,8 @@ pip install -r requirements.txt
 
 ## Reproducing Paper Experiments
 
-We include `data/LFW.pt` (shape `(127, 12, 512)`, `float32`, unit-norm 512-D ArcFace features; no raw images or identity labels, provided for academic reproducibility only) so the main and security scripts can be verified out of the box on LFW (e.g., `POB_DATASETS=LFW python scripts/faceless_forgery_attack.py`).
-To reproduce all four datasets, place `CASIA-WebFace.pt`, `ColorFeret.pt`, and `FEI.pt` (same `(127, 12, 512)` format) in `./data`. Additional data files used by individual scripts:
+We include `data/LFW.pt` (shape `(127, 12, 512)`, `float32`, unit-norm 512-D ArcFace features; no raw images or identity labels, provided for academic reproducibility only) and set `DATASETS = ("LFW",)` by default so the main, timing, and security scripts run out of the box.
+To reproduce all four datasets, place `CASIA-WebFace.pt`, `ColorFeret.pt`, and `FEI.pt` (same `(127, 12, 512)` format) in `./data` and set `POB_DATASETS=LFW,CASIA-WebFace,ColorFeret,FEI`. Additional data files used by individual scripts:
 
 - `data/muct_heldout_127_12_512.pt`: held-out MUCT ArcFace feature tensor of shape `(127, 12, 512)` (`float32`, unit-norm) for `scripts/parameter_selection_muct.py`.
 - `data/pairs.txt`: official LFW 10-fold verification pairs file (tab-separated header `10\t300` followed by 6,000 genuine/impostor pairs) for `scripts/lfw_10fold_evaluation.py`.

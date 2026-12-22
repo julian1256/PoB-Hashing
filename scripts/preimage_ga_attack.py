@@ -21,7 +21,7 @@ OUT_DIR = Path(os.environ.get("POB_OUT_DIR", "outputs"))
 DATASETS = (
     tuple(os.environ["POB_DATASETS"].split(","))
     if "POB_DATASETS" in os.environ
-    else ("LFW", "CASIA-WebFace", "ColorFeret", "FEI")
+    else ("LFW",)  # full four datasets: ("LFW", "CASIA-WebFace", "ColorFeret", "FEI")
 )
 SEED = 101
 N_IDENTITIES = int(os.environ.get("POB_GA_N", "127"))

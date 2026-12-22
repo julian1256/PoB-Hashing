@@ -24,7 +24,7 @@ OUT_DIR = Path(os.environ.get("POB_OUT_DIR", "outputs"))
 DATASETS = (
     tuple(os.environ["POB_DATASETS"].split(","))
     if "POB_DATASETS" in os.environ
-    else ("LFW", "CASIA-WebFace", "ColorFeret", "FEI")
+    else ("LFW",)  # full four datasets: ("LFW", "CASIA-WebFace", "ColorFeret", "FEI")
 )
 KS = (1, 2, 3, 5, 10)
 BASE_SEED = 101
